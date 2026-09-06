@@ -1,0 +1,17 @@
+go:
+  data:
+    hbase:
+      zkquorum: 127.0.0.1:2181     # zookeeper quorum, 逗号分隔, 必填
+      zkroot: /hbase              # 可选, zookeeper znode 父节点, 默认 /hbase
+      user: ""                    # 可选, effective user
+      readTimeout: 30             # 可选, Region 读超时(秒)
+      lookupTimeout: 30           # 可选, Region 定位超时(秒)
+      zkTimeout: 30               # 可选, ZooKeeper 会话超时(秒)
+      # multi: false              # 多连接模式开关
+      # conns: c1,c2              # multi=true 时的连接 tag 列表
+      # c1:
+      #   zkquorum: 10.0.0.1:2181
+      #   zkroot: /hbase
+      # c2:
+      #   zkquorum: 10.0.0.2:2181
+      #   zkroot: /hbase

@@ -63,7 +63,7 @@ go:
         zkroot: /hbase
 ```
 
-多连接模式下所有读写方法都必须显式传入 `tag`（如 `HBASE.Get("c1", "t", "rk")`）；单连接模式 `tag` 传空串即可。
+多连接模式下所有读写方法都必须显式传入 `tag`（如 `Hbase.Get("c1", "t", "rk")`）；单连接模式 `tag` 传空串即可。
 
 ## API
 
@@ -77,17 +77,17 @@ values := map[string]map[string][]byte{
 }
 
 // 写入
-err := hbase.HBASE.Put("", "user", "rk1", values)
+err := hbase.Hbase.Put("", "user", "rk1", values)
 
 // 读取整行
-row, err := hbase.HBASE.Get("", "user", "rk1")
+row, err := hbase.Hbase.Get("", "user", "rk1")
 // row => map[string]map[string][]byte{"cf": {"name": []byte("maczh"), "age": []byte("18")}}
 
 // 只读指定列族/列
-row, err = hbase.HBASE.Get("", "user", "rk1", hbase.WithFamilies(map[string][]string{"cf": {"name"}}))
+row, err = hbase.Hbase.Get("", "user", "rk1", hbase.WithFamilies(map[string][]string{"cf": {"name"}}))
 
 // 前缀过滤器扫描(需 github.com/tsuna/gohbase/filter)
-rows, err := hbase.HBASE.Scan("", "user", hbase.WithFilter(filter.NewPrefixFilter([]byte("rk"))))
+rows, err := hbase.Hbase.Scan("", "user", hbase.WithFilter(filter.NewPrefixFilter([]byte("rk"))))
 for _, r := range rows {
     fmt.Println(r.Key, r.Values) // r.Key 为行键
 }
@@ -97,47 +97,47 @@ for _, r := range rows {
 
 ```go
 // 删除整行
-err := hbase.HBASE.Delete("", "user", "rk1", nil)
+err := hbase.Hbase.Delete("", "user", "rk1", nil)
 
 // 仅删除指定 cells
-err = hbase.HBASE.Delete("", "user", "rk1", map[string]map[string][]byte{"cf": {"age": nil}})
+err = hbase.Hbase.Delete("", "user", "rk1", map[string]map[string][]byte{"cf": {"age": nil}})
 ```
 
 ### 原子操作
 
 ```go
 // 追加(字节拼接)
-newVals, err := hbase.HBASE.Append("", "user", "rk1", map[string]map[string][]byte{"cf": {"visit": []byte("1")}})
+newVals, err := hbase.Hbase.Append("", "user", "rk1", map[string]map[string][]byte{"cf": {"visit": []byte("1")}})
 
 // 计数器自增(值为 8 字节大端编码的增量, 返回自增后结果)
-cnt, err := hbase.HBASE.Increment("", "counter", "page", map[string]map[string][]byte{"cf": {"hits": encodeInt64(1)}})
+cnt, err := hbase.Hbase.Increment("", "counter", "page", map[string]map[string][]byte{"cf": {"hits": encodeInt64(1)}})
 
 // CAS 写入: 仅当 cf:name == []byte("maczh") 时写入
-ok, err := hbase.HBASE.CheckAndPut("", "user", "rk1", values, "cf", "name", []byte("maczh"))
+ok, err := hbase.Hbase.CheckAndPut("", "user", "rk1", values, "cf", "name", []byte("maczh"))
 ```
 
 ### 管理操作
 
 ```go
 // 建表
-err := hbase.HBASE.CreateTable("", "user", map[string]map[string]string{
+err := hbase.Hbase.CreateTable("", "user", map[string]map[string]string{
     "cf": {"MAX_VERSIONS": "1"},
 })
 
 // 删表
-err = hbase.HBASE.DeleteTable("", "user")
+err = hbase.Hbase.DeleteTable("", "user")
 ```
 
 ### 底层客户端逃逸
 
 ```go
 // 原生 gohbase.Client, 可用于批量(SendBatch)、原生 Scan 等高级用法
-cli, err := hbase.HBASE.Client("")
+cli, err := hbase.Hbase.Client("")
 // 原生 gohbase.AdminClient, 用于快照、集群状态等
-admin, err := hbase.HBASE.AdminClient("")
+admin, err := hbase.Hbase.AdminClient("")
 
 // 健康探测
-err = hbase.HBASE.Ping("")
+err = hbase.Hbase.Ping("")
 ```
 
 所有读写方法均有对应的 `...Context(ctx context.Context, ...)` 变体（如 `GetContext`、`PutContext`、`ScanContext`、`DeleteContext`、`AppendContext`、`IncrementContext`），用于传递超时与取消信号。`Init`/`Check`/`Close` 与 NATS 插件签名一致，由 MGIN 框架自动回调。

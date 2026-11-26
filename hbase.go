@@ -3,8 +3,10 @@ package hbase
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/knadh/koanf"
@@ -21,11 +23,14 @@ import (
 // 通过 app.MGin.UsePlugin("hbase", hbase.HBASE) 加载后, 可像使用其他 MGin 数据库插件一样
 // 通过 hbase.HBASE.Get/Put/Delete/Scan 等操作 HBase 表。
 type hbase struct {
+	mu          sync.RWMutex
+	reconnectMu sync.Mutex
 	configData  []byte
 	conf        *koanf.Koanf
 	multi       bool
 	tags        []string
 	connections map[string]*connection
+	closed      bool
 }
 
 // connection 保存单个 HBase 集群连接(底层 gohbase Client + AdminClient)及其配置, 便于断线重连。
@@ -71,92 +76,111 @@ func WithFilter(f filter.Filter) QueryOption {
 
 // Init 由 MGIN 框架在加载插件时回调, configData 为配置中心下发的 hbase-*.yml 原始内容。
 func (m *hbase) Init(configData []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.connections == nil {
+		m.connections = make(map[string]*connection)
+	}
+	// Init may be called more than once by a host which reloads plugins. Do not
+	// retain clients from the previous configuration.
+	for tag, conn := range m.connections {
+		closeConnection(conn)
+		delete(m.connections, tag)
+	}
+	m.closed = false
 	m.configData = configData
 	m.conf = koanf.New(".")
 	if err := m.conf.Load(rawbytes.Provider(m.configData), yaml.Parser()); err != nil {
 		logger.Error("load hbase config failed, err: " + err.Error())
 		return
 	}
-	if m.connections == nil {
-		m.connections = make(map[string]*connection)
-		m.tags = make([]string, 0)
-		m.multi = m.conf.Bool("go.data.hbase.multi")
-		if m.multi {
-			tags := strings.Split(m.conf.String("go.data.hbase.conns"), ",")
-			m.tags = tags
-			for _, tag := range tags {
-				tag = strings.TrimSpace(tag)
-				if tag == "" {
-					continue
-				}
-				conn := buildConnFromConfig(m.conf, "go.data.hbase."+tag)
-				if err := openConn(conn); err != nil {
-					logger.Error("init HBase client failed, tag: " + tag + ", err: " + err.Error())
-					continue
-				}
-				m.connections[tag] = conn
-				logger.Info("init HBase client success, tag: " + tag + ", quorum: " + conn.zkquorum)
-			}
-		} else {
-			conn := buildConnFromConfig(m.conf, "go.data.hbase")
+	m.tags = make([]string, 0)
+	m.multi = m.conf.Bool("go.data.hbase.multi")
+	if m.multi {
+		tags := strings.Split(m.conf.String("go.data.hbase.conns"), ",")
+		m.tags = tags
+		for _, tag := range tags {
+			tag = strings.TrimSpace(tag)
+			if tag == "" { continue }
+			conn := buildConnFromConfig(m.conf, "go.data.hbase."+tag)
 			if err := openConn(conn); err != nil {
-				logger.Error("init HBase client failed, err: " + err.Error())
-				return
+				logger.Error("init HBase client failed, tag: " + tag + ", err: " + err.Error())
+				continue
 			}
-			m.connections[defaultTag] = conn
-			logger.Info("init HBase client success, quorum: " + conn.zkquorum)
+			m.connections[tag] = conn
+			logger.Info("init HBase client success, tag: " + tag + ", quorum: " + conn.zkquorum)
 		}
+	} else {
+		conn := buildConnFromConfig(m.conf, "go.data.hbase")
+		if err := openConn(conn); err != nil {
+			logger.Error("init HBase client failed, err: " + err.Error())
+			return
 	}
+		m.connections[defaultTag] = conn
+		logger.Info("init HBase client success, quorum: " + conn.zkquorum)
 }
 
 // Check 由 MGIN 框架定时(默认5分钟)回调, 检查连接存活, 断线则自动重连。
-func (m *hbase) Check() error {
-	var retErr error
-	if m.multi {
-		for tag, conn := range m.connections {
+func (m *hbase) Check() (retErr error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			retErr = fmt.Errorf("hbase health check panicked: %v", recovered)
+		}
+	}()
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return errors.New("hbase is closed")
+	}
+	conns := make(map[string]*connection, len(m.connections))
+	for tag, conn := range m.connections { conns[tag] = conn }
+	multi := m.multi
+	m.mu.RUnlock()
+	if multi {
+		for tag, conn := range conns {
 			if conn == nil || conn.Client == nil {
-				c, err := reconnect(conn)
+				c, err := m.reconnect(conn)
 				if err != nil {
 					logger.Error("reconnect HBase failed, tag: " + tag + ", err: " + err.Error())
 					retErr = err
 					continue
 				}
-				m.connections[tag] = c
+				m.replaceConnection(tag, c)
 				logger.Info("reconnect HBase success, tag: " + tag)
 				continue
 			}
 			if err := m.ping(conn); err != nil {
 				logger.Error("HBase client not healthy, tag: " + tag + ", try reconnect: " + err.Error())
-				c, e2 := reconnect(conn)
+				c, e2 := m.reconnect(conn)
 				if e2 != nil {
 					logger.Error("reconnect HBase failed, tag: " + tag + ", err: " + e2.Error())
 					retErr = e2
 					continue
 				}
-				m.connections[tag] = c
+				m.replaceConnection(tag, c)
 				logger.Info("reconnect HBase success, tag: " + tag)
 			}
 		}
 	} else {
-		conn, ok := m.connections[defaultTag]
+		conn, ok := conns[defaultTag]
 		if !ok || conn == nil || conn.Client == nil {
-			c, err := reconnect(conn)
+			c, err := m.reconnect(conn)
 			if err != nil {
 				logger.Error("reconnect HBase failed, err: " + err.Error())
 				return err
 			}
-			m.connections[defaultTag] = c
+			if !m.replaceConnection(defaultTag, c) { return nil, errors.New("hbase is closed") }
 			logger.Info("reconnect HBase success")
 			return nil
 		}
 		if err := m.ping(conn); err != nil {
 			logger.Error("HBase client not healthy, try reconnect: " + err.Error())
-			c, e2 := reconnect(conn)
+			c, e2 := m.reconnect(conn)
 			if e2 != nil {
 				logger.Error("reconnect HBase failed, err: " + e2.Error())
 				return e2
 			}
-			m.connections[defaultTag] = c
+			m.replaceConnection(defaultTag, c)
 			logger.Info("reconnect HBase success")
 		}
 	}
@@ -165,63 +189,91 @@ func (m *hbase) Check() error {
 
 // Close 由 MGIN 框架在退出时回调, 关闭所有 HBase 客户端。
 func (m *hbase) Close() {
-	if m.multi {
-		for tag, conn := range m.connections {
-			if conn != nil && conn.Client != nil {
-				conn.Client.Close()
-			}
-			logger.Info("disconnect HBase success, tag: " + tag + ", quorum: " + conn.zkquorum)
-			delete(m.connections, tag)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.Error("close HBase client panicked: " + fmt.Sprint(recovered))
 		}
-	} else {
-		if conn, ok := m.connections[defaultTag]; ok && conn != nil {
-			if conn.Client != nil {
-				conn.Client.Close()
-			}
-			logger.Info("disconnect HBase success, quorum: " + conn.zkquorum)
-			delete(m.connections, defaultTag)
-		}
+	}()
+	m.mu.Lock()
+	if m.closed { m.mu.Unlock(); return }
+	m.closed = true
+	conns := m.connections
+	m.connections = make(map[string]*connection)
+	m.mu.Unlock()
+	for tag, conn := range conns {
+		closeConnection(conn)
+		quorum := ""
+		if conn != nil { quorum = conn.zkquorum }
+		logger.Info("disconnect HBase success, tag: " + tag + ", quorum: " + quorum)
 	}
 }
 
 // GetConnection 获取(必要时重连)指定 tag 的 HBase 连接。单连接模式下 tag 可传空串。
 func (m *hbase) GetConnection(tag ...string) (*connection, error) {
-	if !m.multi {
+	m.mu.RLock()
+	if m.closed { m.mu.RUnlock(); return nil, errors.New("hbase is closed") }
+	multi := m.multi
+	if !multi {
 		conn, ok := m.connections[defaultTag]
+		m.mu.RUnlock()
 		if !ok || conn == nil {
 			return nil, errors.New("hbase connection not initialized")
 		}
 		if conn.Client == nil {
-			c, err := reconnect(conn)
+			c, err := m.reconnect(conn)
 			if err != nil {
 				logger.Error("reconnect HBase failed, err: " + err.Error())
 				return nil, err
 			}
-			m.connections[defaultTag] = c
+			m.replaceConnection(defaultTag, c)
 			logger.Info("reconnect HBase success")
 			return c, nil
 		}
 		return conn, nil
 	}
 	if len(tag) == 0 || strings.TrimSpace(tag[0]) == "" {
+		m.mu.RUnlock()
 		return nil, errors.New("tag is required for multi connections")
 	}
 	t := strings.TrimSpace(tag[0])
 	conn, ok := m.connections[t]
+	m.mu.RUnlock()
 	if !ok || conn == nil {
 		return nil, errors.New("connection not found for tag: " + t)
 	}
 	if conn.Client == nil {
-		c, err := reconnect(conn)
+		c, err := m.reconnect(conn)
 		if err != nil {
 			logger.Error("reconnect HBase failed, tag: " + t + ", err: " + err.Error())
 			return nil, err
 		}
-		m.connections[t] = c
+		if !m.replaceConnection(t, c) { return nil, errors.New("hbase is closed") }
 		logger.Info("reconnect HBase success, tag: " + t)
 		return c, nil
 	}
 	return conn, nil
+}
+
+func (m *hbase) replaceConnection(tag string, next *connection) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed { closeConnection(next); return false }
+	old := m.connections[tag]
+	m.connections[tag] = next
+	if old != nil && old != next { closeConnection(old) }
+	return true
+}
+
+func closeConnection(conn *connection) {
+	if conn != nil && conn.Client != nil { conn.Client.Close() }
+}
+
+// reconnect serializes client construction so concurrent health checks and
+// requests cannot create multiple replacement clients for the same outage.
+func (m *hbase) reconnect(c *connection) (*connection, error) {
+	m.reconnectMu.Lock()
+	defer m.reconnectMu.Unlock()
+	return reconnect(c)
 }
 
 // Client 返回底层的 gohbase.Client, 供需要高级用法(批量、CheckAndPut、原生 Scan 等)的场景使用。
@@ -231,6 +283,7 @@ func (m *hbase) Client(tag string) (gohbase.Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	if conn.Client == nil { return nil, errors.New("hbase client is unavailable") }
 	return conn.Client, nil
 }
 
@@ -240,11 +293,17 @@ func (m *hbase) AdminClient(tag string) (gohbase.AdminClient, error) {
 	if err != nil {
 		return nil, err
 	}
+	if conn.Admin == nil { return nil, errors.New("hbase admin client is unavailable") }
 	return conn.Admin, nil
 }
 
 // Ping 探测指定 tag 的 HBase 集群是否可用(通过 AdminClient.ClusterStatus)。
-func (m *hbase) Ping(tag ...string) error {
+func (m *hbase) Ping(tag ...string) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("hbase ping panicked: %v", recovered)
+		}
+	}()
 	conn, err := m.GetConnection(tag...)
 	if err != nil {
 		return err
@@ -262,6 +321,7 @@ func (m *hbase) Get(tag, table, rowKey string, opts ...QueryOption) (map[string]
 
 // GetContext 带 context 的 Get, 见 Get。
 func (m *hbase) GetContext(ctx context.Context, tag, table, rowKey string, opts ...QueryOption) (map[string]map[string][]byte, error) {
+	ctx = nonNilContext(ctx)
 	conn, err := m.GetConnection(tag)
 	if err != nil {
 		return nil, err
@@ -271,6 +331,7 @@ func (m *hbase) GetContext(ctx context.Context, tag, table, rowKey string, opts 
 		logger.Error("build hbase get failed, table: " + table + ", err: " + err.Error())
 		return nil, err
 	}
+	if conn == nil || conn.Client == nil { return nil, errors.New("hbase client is unavailable") }
 	res, err := conn.Client.Get(getReq)
 	if err != nil {
 		logger.Error("hbase get failed, table: " + table + ", row: " + rowKey + ", err: " + err.Error())
@@ -286,6 +347,7 @@ func (m *hbase) Put(tag, table, rowKey string, values map[string]map[string][]by
 
 // PutContext 带 context 的 Put, 见 Put。
 func (m *hbase) PutContext(ctx context.Context, tag, table, rowKey string, values map[string]map[string][]byte) error {
+	ctx = nonNilContext(ctx)
 	conn, err := m.GetConnection(tag)
 	if err != nil {
 		return err
@@ -295,6 +357,7 @@ func (m *hbase) PutContext(ctx context.Context, tag, table, rowKey string, value
 		logger.Error("build hbase put failed, table: " + table + ", err: " + err.Error())
 		return err
 	}
+	if conn == nil || conn.Client == nil { return errors.New("hbase client is unavailable") }
 	if _, err = conn.Client.Put(putReq); err != nil {
 		logger.Error("hbase put failed, table: " + table + ", row: " + rowKey + ", err: " + err.Error())
 		return err
@@ -310,6 +373,7 @@ func (m *hbase) Delete(tag, table, rowKey string, values map[string]map[string][
 
 // DeleteContext 带 context 的 Delete, 见 Delete。
 func (m *hbase) DeleteContext(ctx context.Context, tag, table, rowKey string, values map[string]map[string][]byte) error {
+	ctx = nonNilContext(ctx)
 	conn, err := m.GetConnection(tag)
 	if err != nil {
 		return err
@@ -319,6 +383,7 @@ func (m *hbase) DeleteContext(ctx context.Context, tag, table, rowKey string, va
 		logger.Error("build hbase delete failed, table: " + table + ", err: " + err.Error())
 		return err
 	}
+	if conn == nil || conn.Client == nil { return errors.New("hbase client is unavailable") }
 	if _, err = conn.Client.Delete(delReq); err != nil {
 		logger.Error("hbase delete failed, table: " + table + ", row: " + rowKey + ", err: " + err.Error())
 		return err
@@ -333,6 +398,7 @@ func (m *hbase) Scan(tag, table string, opts ...QueryOption) ([]Row, error) {
 
 // ScanContext 带 context 的 Scan, 见 Scan。
 func (m *hbase) ScanContext(ctx context.Context, tag, table string, opts ...QueryOption) ([]Row, error) {
+	ctx = nonNilContext(ctx)
 	conn, err := m.GetConnection(tag)
 	if err != nil {
 		return nil, err
@@ -342,7 +408,9 @@ func (m *hbase) ScanContext(ctx context.Context, tag, table string, opts ...Quer
 		logger.Error("build hbase scan failed, table: " + table + ", err: " + err.Error())
 		return nil, err
 	}
+	if conn == nil || conn.Client == nil { return nil, errors.New("hbase client is unavailable") }
 	scanner := conn.Client.Scan(scanReq)
+	if scanner == nil { return nil, errors.New("hbase scanner is unavailable") }
 	defer scanner.Close()
 	rows := make([]Row, 0)
 	for {
@@ -369,6 +437,7 @@ func (m *hbase) Append(tag, table, rowKey string, values map[string]map[string][
 
 // AppendContext 带 context 的 Append, 见 Append。
 func (m *hbase) AppendContext(ctx context.Context, tag, table, rowKey string, values map[string]map[string][]byte) (map[string]map[string][]byte, error) {
+	ctx = nonNilContext(ctx)
 	conn, err := m.GetConnection(tag)
 	if err != nil {
 		return nil, err
@@ -378,6 +447,7 @@ func (m *hbase) AppendContext(ctx context.Context, tag, table, rowKey string, va
 		logger.Error("build hbase append failed, table: " + table + ", err: " + err.Error())
 		return nil, err
 	}
+	if conn == nil || conn.Client == nil { return nil, errors.New("hbase client is unavailable") }
 	res, err := conn.Client.Append(appReq)
 	if err != nil {
 		logger.Error("hbase append failed, table: " + table + ", row: " + rowKey + ", err: " + err.Error())
@@ -394,6 +464,7 @@ func (m *hbase) Increment(tag, table, rowKey string, values map[string]map[strin
 
 // IncrementContext 带 context 的 Increment, 见 Increment。
 func (m *hbase) IncrementContext(ctx context.Context, tag, table, rowKey string, values map[string]map[string][]byte) (int64, error) {
+	ctx = nonNilContext(ctx)
 	conn, err := m.GetConnection(tag)
 	if err != nil {
 		return 0, err
@@ -403,6 +474,7 @@ func (m *hbase) IncrementContext(ctx context.Context, tag, table, rowKey string,
 		logger.Error("build hbase increment failed, table: " + table + ", err: " + err.Error())
 		return 0, err
 	}
+	if conn == nil || conn.Client == nil { return 0, errors.New("hbase client is unavailable") }
 	v, err := conn.Client.Increment(incReq)
 	if err != nil {
 		logger.Error("hbase increment failed, table: " + table + ", row: " + rowKey + ", err: " + err.Error())
@@ -422,6 +494,7 @@ func (m *hbase) CheckAndPut(tag, table, rowKey string, values map[string]map[str
 		logger.Error("build hbase checkandput failed, table: " + table + ", err: " + err.Error())
 		return false, err
 	}
+	if conn == nil || conn.Client == nil { return false, errors.New("hbase client is unavailable") }
 	ok, err := conn.Client.CheckAndPut(putReq, family, qualifier, expectedValue)
 	if err != nil {
 		logger.Error("hbase checkandput failed, table: " + table + ", row: " + rowKey + ", err: " + err.Error())
@@ -433,7 +506,12 @@ func (m *hbase) CheckAndPut(tag, table, rowKey string, values map[string]map[str
 // ---- 管理 API ----
 
 // CreateTable 新建表。families 格式为 列族名 -> 列族属性(如 {"MAX_VERSIONS":"1"})。单连接模式下 tag 传空串。
-func (m *hbase) CreateTable(tag, table string, families map[string]map[string]string) error {
+func (m *hbase) CreateTable(tag, table string, families map[string]map[string]string) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("hbase create table panicked: %v", recovered)
+		}
+	}()
 	conn, err := m.GetConnection(tag)
 	if err != nil {
 		return err
@@ -450,7 +528,12 @@ func (m *hbase) CreateTable(tag, table string, families map[string]map[string]st
 }
 
 // DeleteTable 删除表。单连接模式下 tag 传空串。
-func (m *hbase) DeleteTable(tag, table string) error {
+func (m *hbase) DeleteTable(tag, table string) (err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("hbase delete table panicked: %v", recovered)
+		}
+	}()
 	conn, err := m.GetConnection(tag)
 	if err != nil {
 		return err
@@ -482,6 +565,11 @@ func (m *hbase) ping(conn *connection) error {
 	return err
 }
 
+func nonNilContext(ctx context.Context) context.Context {
+	if ctx == nil { return context.Background() }
+	return ctx
+}
+
 // reconnect 基于已有连接配置重建 gohbase Client 与 AdminClient, 返回新的 connection。
 // 入参为 nil 时返回错误(说明连接从未初始化, 很可能是 zkquorum 缺失)。
 func reconnect(c *connection) (*connection, error) {
@@ -491,6 +579,9 @@ func reconnect(c *connection) (*connection, error) {
 	if strings.TrimSpace(c.zkquorum) == "" {
 		return nil, errors.New("hbase zkquorum is required")
 	}
+	// Never mutate a published connection in place. Callers may still be using
+	// it while Check/GetConnection are constructing the replacement.
+	next := *c
 	opts := []gohbase.Option{}
 	if c.user != "" {
 		opts = append(opts, gohbase.EffectiveUser(c.user))
@@ -507,10 +598,10 @@ func reconnect(c *connection) (*connection, error) {
 	if c.zkTimeout > 0 {
 		opts = append(opts, gohbase.ZookeeperTimeout(time.Duration(c.zkTimeout)*time.Second))
 	}
-	c.Client = gohbase.NewClient(c.zkquorum, opts...)
-	c.Admin = gohbase.NewAdminClient(c.zkquorum, opts...)
-	c.connected = true
-	return c, nil
+	next.Client = gohbase.NewClient(c.zkquorum, opts...)
+	next.Admin = gohbase.NewAdminClient(c.zkquorum, opts...)
+	next.connected = true
+	return &next, nil
 }
 
 // openConn 在 Init 阶段建立连接(懒连接, 不报错; 真正的连通性由 Check/Ping 验证)。

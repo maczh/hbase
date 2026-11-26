@@ -73,6 +73,32 @@ func TestHbase(t *testing.T) {
 	Hbase.Close()
 }
 
+func TestLifecycleSafety(t *testing.T) {
+	tests := []struct {
+		name string
+		fn   func(*hbase) error
+	}{
+		{name: "closed connection lookup", fn: func(m *hbase) error {
+			_, err := m.GetConnection("")
+			return err
+		}},
+		{name: "repeated close", fn: func(m *hbase) error {
+			m.Close()
+			m.Close()
+			return nil
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &hbase{connections: map[string]*connection{"0": nil}}
+			m.Close()
+			if err := tt.fn(m); err == nil && tt.name == "closed connection lookup" {
+				t.Fatal("expected closed connection error")
+			}
+		})
+	}
+}
+
 // dialZK 在 timeout 内尝试 TCP 连接 ZooKeeper quorum 中的第一个地址(默认端口 2181)。
 func dialZK(addr string) error {
 	host, port, err := net.SplitHostPort(addr)
@@ -96,7 +122,14 @@ func dialZK(addr string) error {
 // fn 内部不得调用任何 *testing.T 方法(避免非测试 goroutine 调用 t.Skip 等导致 panic)。
 func runWithTimeout(d time.Duration, fn func() error) error {
 	errc := make(chan error, 1)
-	go func() { errc <- fn() }()
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				errc <- fmt.Errorf("hbase operation panicked: %v", recovered)
+			}
+		}()
+		errc <- fn()
+	}()
 	select {
 	case err := <-errc:
 		return err
